@@ -207,6 +207,7 @@
       const [deleteModal, setDeleteModal] = useState({ isOpen: false, title: '', type: '', id: null });
       const [importModal, setImportModal] = useState({ isOpen: false, targetDate: '', weekOnly: false });
       const [selectedImportTodoIds, setSelectedImportTodoIds] = useState([]);
+      const [importSource, setImportSource] = useState('todos');
       const [weeklyImportCategoryFilter, setWeeklyImportCategoryFilter] = useState('all');
       const [editCatModal, setEditCatModal] = useState({ isOpen: false, category: null });
       const [expandedScheduleId, setExpandedScheduleId] = useState(null);
@@ -279,11 +280,26 @@
             (category.id === 'cat-uncategorized' && !validIds.has(t.categoryId))))
         })).filter(g => g.items.length);
       }, [categories, todos]);
-      const importableIdSet = useMemo(
-        () => new Set(weeklyImportGroups.flatMap(g => g.items.map(t => t.id))), [weeklyImportGroups]);
+      // The destination itself is excluded. A week-only task has its own bucket,
+      // even though its stored date is the Monday anchor.
+      const scheduleImportGroups = useMemo(() => {
+        if (!importModal.isOpen || !importModal.targetDate) return [];
+        const monday = mondayForDate(importModal.targetDate);
+        const days = Array.from({ length: 7 }, (_, i) => addDateDays(monday, i));
+        const groups = [
+          { category: { id: 'week-only', name: '주간업무' }, items: importModal.weekOnly ? [] : schedules.filter(s => s.weekOnly === true && s.date === monday) },
+          ...days.map((date, i) => ({
+            category: { id: date, name: `${Number(date.slice(-2))}(${WEEKDAYS[i]})` },
+            items: !importModal.weekOnly && date === importModal.targetDate ? [] :
+              schedules.filter(s => s.weekOnly !== true && s.date === date)
+          }))
+        ];
+        return groups.filter(g => g.items.length);
+      }, [schedules, importModal]);
+      const importGroups = importSource === 'schedules' ? scheduleImportGroups : weeklyImportGroups;
+      const importableItems = useMemo(() => importGroups.flatMap(g => g.items), [importGroups]);
+      const importableIdSet = useMemo(() => new Set(importableItems.map(t => t.id)), [importableItems]);
       const selectedValidImportIds = selectedImportTodoIds.filter(id => importableIdSet.has(id));
-      // 기존의 상단 '전체 카테고리/모두 선택' UI 역시 그룹의 같은 실시간 데이터를 사용합니다.
-      const importableTodos = useMemo(() => weeklyImportGroups.flatMap(g => g.items), [weeklyImportGroups]);
 
       // 월요일 00:00에 주가 바뀌도록 현지 날짜를 상태로 관리합니다.
       // 일요일은 기존 주의 마지막 날, 월요일은 새 주의 첫날입니다.
@@ -372,10 +388,12 @@
             // 복사한 일정이 미완료로 만료되더라도 동일한 미완료 원본이 있으면
             // 할 일을 중복 생성하지 않습니다. 편집한 복사본/삭제된 원본의 내용은 복구합니다.
             const restoredTodos = expiredUncompleted.filter(item => {
-              if (!item.copiedFromTodoId) return true;
-              return !prev.some(t => t.id === item.copiedFromTodoId && !t.completed &&
-                t.title === item.title && (t.details || '') === (item.details || '') &&
-                (t.categoryId || 'cat-uncategorized') === (item.categoryId || 'cat-uncategorized'));
+              const sameUnfinished = t => !t.completed && t.title === item.title &&
+                (t.details || '') === (item.details || '') &&
+                (t.categoryId || 'cat-uncategorized') === (item.categoryId || 'cat-uncategorized');
+              if (item.copiedFromScheduleId && schedules.some(t => t.id === item.copiedFromScheduleId && sameUnfinished(t))) return false;
+              if (item.copiedFromTodoId && prev.some(t => t.id === item.copiedFromTodoId && sameUnfinished(t))) return false;
+              return true;
             }).map(item => ({
               id: item.sourceTodoId || createPlannerId('todo-restored'),
               categoryId: item.categoryId || 'cat-uncategorized',
@@ -518,12 +536,19 @@
       const openWeeklyImport = (targetDate, weekOnly = false) => {
         setSelectedImportTodoIds([]);
         setWeeklyImportCategoryFilter('all');
+        setImportSource('todos');
         setImportModal({ isOpen: true, targetDate, weekOnly });
       };
       const closeWeeklyImport = () => {
         setSelectedImportTodoIds([]);
         setWeeklyImportCategoryFilter('all');
         setImportModal({ isOpen: false, targetDate: '', weekOnly: false });
+      };
+      const switchImportSource = source => {
+        if (source === importSource) return;
+        setImportSource(source);
+        setSelectedImportTodoIds([]);
+        setWeeklyImportCategoryFilter('all');
       };
       const toggleImportTodo = (id) => setSelectedImportTodoIds(prev =>
         prev.includes(id) ? prev.filter(x => x !== id) : [...prev, id]);
@@ -533,20 +558,39 @@
         return all ? rest : [...rest, ...items.map(t => t.id)];
       });
       const importSelectedTodos = (mode) => {
-        const picked = weeklyImportGroups.flatMap(g => g.items).filter(t => selectedValidImportIds.includes(t.id));
+        const picked = importableItems.filter(t => selectedValidImportIds.includes(t.id));
         if (!picked.length) return;
         const now = new Date().toISOString();
-        const newSchedules = picked.map(t => ({
-          id: createPlannerId('sched'),
-          title: t.title, details: t.details || '', categoryId: t.categoryId,
-          date: importModal.targetDate, ...(importModal.weekOnly ? {weekOnly: true} : {}), completed: false,
-          ...(mode === 'copy' ? { copiedFromTodoId: t.id } : { sourceTodoId: t.id }), createdAt: now
-        }));
-        if (mode !== 'copy') {
-          const pickedIds = new Set(picked.map(t => t.id));
-          setTodos(prev => compactTodoRanking(prev.filter(t => !pickedIds.has(t.id))));
+        const pickedIds = new Set(picked.map(t => t.id));
+        const destination = s => {
+          const next = { ...s, date: importModal.targetDate };
+          if (importModal.weekOnly) next.weekOnly = true;
+          else if (next.weekOnly === true) delete next.weekOnly;
+          return next;
+        };
+        if (importSource === 'schedules') {
+          if (mode === 'copy') {
+            const copies = picked.map(s => destination({
+              id: createPlannerId('sched'), title: s.title, details: s.details || '',
+              categoryId: s.categoryId || 'cat-uncategorized', completed: false,
+              copiedFromScheduleId: s.id,
+              ...(s.copiedFromTodoId ? { copiedFromTodoId: s.copiedFromTodoId } : {}),
+              createdAt: now
+            }));
+            setSchedules(prev => [...prev, ...copies]);
+          } else {
+            // Move the existing record, not a newly created duplicate; keep completion, memo and source IDs.
+            setSchedules(prev => prev.map(s => pickedIds.has(s.id) ? destination(s) : s));
+            setExpandedScheduleId(null);
+          }
+        } else {
+          const newSchedules = picked.map(t => destination({
+            id: createPlannerId('sched'), title: t.title, details: t.details || '', categoryId: t.categoryId,
+            completed: false, ...(mode === 'copy' ? { copiedFromTodoId: t.id } : { sourceTodoId: t.id }), createdAt: now
+          }));
+          if (mode !== 'copy') setTodos(prev => compactTodoRanking(prev.filter(t => !pickedIds.has(t.id))));
+          setSchedules(prev => [...prev, ...newSchedules]);
         }
-        setSchedules(prev => [...prev, ...newSchedules]);
         closeWeeklyImport();
       };
 
@@ -1440,23 +1484,26 @@
 
           {/* ====== 가져오기 팝업: 할 일과 실시간 연동 / 카테고리별 다중 선택 ====== */}
           {importModal.isOpen && (
-            <div className="fixed inset-0 bg-black/40 flex items-center justify-center p-4 z-50">
+            <div role="dialog" aria-modal="true" aria-label="일정 가져오기" className="fixed inset-0 bg-black/40 flex items-center justify-center p-4 z-50">
               <div className="bg-white rounded-2xl p-5 max-w-sm w-full shadow-xl space-y-3 border border-slate-100 max-h-[85vh] flex flex-col">
                 <div className="flex justify-between items-center border-b pb-2">
-                  <h3 className="text-sm font-bold text-slate-800">{importModal.weekOnly ? '주간 주요업무로 할 일 가져오기' : `${importModal.targetDate}에 할 일 가져오기`}</h3>
+                  <h3 className="text-sm font-bold text-slate-800">{importModal.weekOnly ? '주간업무로 가져오기' : `${Number(importModal.targetDate.slice(-2))}일 일정 가져오기`}</h3>
                   <button type="button" onClick={closeWeeklyImport} className="text-slate-400"><Icon name="x" className="w-4 h-4" /></button>
                 </div>
-                <p className="text-[11px] text-slate-500">여러 개 선택 후 복사(원본 유지) 또는 이동(원본 제거)을 선택하세요.</p>
+                <div role="group" aria-label="가져올 목록" className="grid grid-cols-2 gap-1 p-1 bg-slate-100 rounded-xl">
+                  {[['todos','할 일 목록'],['schedules','이번 주 일정']].map(([source,label]) => (
+                    <button type="button" key={source} aria-pressed={importSource === source} onClick={() => switchImportSource(source)}
+                      className={`rounded-lg px-2 py-2 text-xs font-semibold ${importSource === source ? 'bg-white text-chalcedony-700 shadow-sm' : 'text-slate-500'}`}>{label}</button>
+                  ))}
+                </div>
+                <p className="text-[11px] text-slate-500">{importSource === 'schedules' ? '복사는 새 미완료 일정, 이동은 기존 완료 여부 그대로 유지.' : '여러 개 선택 후 복사(원본 유지) 또는 이동(원본 제거)을 선택하세요.'}</p>
 
-                {/* 기존 카테고리 필터와 전체 선택·선택 해제 기능 유지 */}
                 <div className="flex items-center gap-2">
-                  <label htmlFor="weekly-import-category-filter" className="text-xs font-bold text-slate-700 shrink-0">카테고리</label>
-                  <select id="weekly-import-category-filter"
-                    value={weeklyImportCategoryFilter}
-                    onChange={e => setWeeklyImportCategoryFilter(e.target.value)}
+                  <label htmlFor="weekly-import-category-filter" className="text-xs font-bold text-slate-700 shrink-0">{importSource === 'schedules' ? '요일' : '카테고리'}</label>
+                  <select id="weekly-import-category-filter" value={weeklyImportCategoryFilter} onChange={e => setWeeklyImportCategoryFilter(e.target.value)}
                     className="flex-1 min-w-0 rounded-xl border border-chalcedony-200 bg-chalcedony-50 px-3 py-2.5 text-xs font-semibold text-chalcedony-800 outline-none focus:border-chalcedony-500">
-                    <option value="all">전체 카테고리 ({importableTodos.length})</option>
-                    {weeklyImportGroups.map(({ category, items }) => (
+                    <option value="all">{importSource === 'schedules' ? '전체 요일' : '전체 카테고리'} ({importableItems.length})</option>
+                    {importGroups.map(({ category, items }) => (
                       <option key={category.id} value={category.id}>{category.name} ({items.length})</option>
                     ))}
                   </select>
@@ -1464,8 +1511,8 @@
                 <div className="flex justify-between items-center gap-2 text-xs border-b border-slate-100 pb-3">
                   <span className="text-chalcedony-700 font-bold whitespace-nowrap">총 {selectedValidImportIds.length}개 선택</span>
                   <div className="flex items-center gap-2">
-                    <button type="button" onClick={() => setSelectedImportTodoIds(importableTodos.map(t => t.id))}
-                      disabled={!importableTodos.length}
+                    <button type="button" onClick={() => setSelectedImportTodoIds(importableItems.map(t => t.id))}
+                      disabled={!importableItems.length}
                       className="text-chalcedony-600 font-semibold disabled:opacity-40">모두 선택</button>
                     <span className="text-slate-300">|</span>
                     <button type="button" onClick={() => setSelectedImportTodoIds([])}
@@ -1475,9 +1522,9 @@
                 </div>
 
                 <div className="flex-1 min-h-0 overflow-y-auto space-y-3 pr-1 overscroll-contain">
-                  {weeklyImportGroups.length === 0 ? (
-                    <p className="text-xs text-slate-400 py-8 text-center">가져올 할 일이 없습니다.</p>
-                  ) : weeklyImportGroups
+                  {importGroups.length === 0 ? (
+                    <p className="text-xs text-slate-400 py-8 text-center">{importSource === 'schedules' ? '가져올 다른 요일 일정이 없습니다.' : '가져올 할 일이 없습니다.'}</p>
+                  ) : importGroups
                     .filter(({ category }) => weeklyImportCategoryFilter === 'all' || category.id === weeklyImportCategoryFilter)
                     .map(({ category, items }) => {
                     const count = items.filter(t => selectedValidImportIds.includes(t.id)).length;
@@ -1496,6 +1543,7 @@
                               <input type="checkbox" checked={checked} onChange={() => toggleImportTodo(todo.id)}
                                 className="w-4 h-4 shrink-0 rounded text-chalcedony-500" />
                               <span className="text-xs text-slate-700 font-medium break-words min-w-0">{todo.title}</span>
+                              {importSource === 'schedules' && todo.completed && <span className="text-[10px] shrink-0 text-chalcedony-700">완료</span>}
                             </label>
                           );
                         })}
