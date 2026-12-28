@@ -291,7 +291,7 @@
           ...days.map((date, i) => ({
             category: { id: date, name: `${Number(date.slice(-2))}(${WEEKDAYS[i]})` },
             items: !importModal.weekOnly && date === importModal.targetDate ? [] :
-              schedules.filter(s => s.weekOnly !== true && s.date === date)
+              schedules.filter(s => s.weekOnly !== true && s.date === date && (!importModal.weekOnly || s.weeklyMajor !== true))
           }))
         ];
         return groups.filter(g => g.items.length);
@@ -343,7 +343,7 @@
         return days;
       };
       const weekDays = useMemo(() => getWeekDaysByOffset(weekOffset), [weekOffset, todayStr]);
-      const weekTasks = useMemo(() => schedules.filter(s => s.weekOnly === true && s.date === weekDays[0]), [schedules, weekDays]);
+      const weekTasks = useMemo(() => schedules.filter(s => (s.weekOnly === true || s.weeklyMajor === true) && weekDays.includes(s.date)), [schedules, weekDays]);
       const calendarWeeks = useMemo(() => monthCalendarWeeks(currentMonthNav.year, currentMonthNav.month), [currentMonthNav]);
       const calendarMonthKey = `${currentMonthNav.year}-${String(currentMonthNav.month).padStart(2, '0')}`;
       const calendarDated = useMemo(() => {
@@ -580,7 +580,12 @@
             setSchedules(prev => [...prev, ...copies]);
           } else {
             // Move the existing record, not a newly created duplicate; keep completion, memo and source IDs.
-            setSchedules(prev => prev.map(s => pickedIds.has(s.id) ? destination(s) : s));
+            setSchedules(prev => prev.map(s => {
+              if (!pickedIds.has(s.id)) return s;
+              if (importModal.weekOnly) return { ...s, weeklyMajor: true };
+              if (s.weekOnly === true) return { ...destination(s), weeklyMajor: true };
+              return destination(s);
+            }));
             setExpandedScheduleId(null);
           }
         } else {
@@ -662,6 +667,7 @@
           date: item.date || '',
           weekOnly: item.weekOnly === true,
           originallyWeekOnly: item.weekOnly === true,
+          weeklyMajor: item.weeklyMajor === true,
           categoryId: item.categoryId || 'cat-uncategorized',
           priority: type === 'todo' && !item.completed ? todoPriority(item) : 0
         });
@@ -693,8 +699,14 @@
           setSchedules(prev => prev.map(i => {
             if (i.id !== id) return i;
             const updated = { ...i, title: cleanTitle, details, date: editModal.weekOnly ? mondayForDate(date) : date };
-            if (editModal.weekOnly) updated.weekOnly = true;
-            else if (updated.weekOnly === true) delete updated.weekOnly;
+            if (editModal.weekOnly) {
+              updated.weekOnly = true;
+              if (updated.weeklyMajor === true) delete updated.weeklyMajor;
+            } else {
+              if (updated.weekOnly === true) delete updated.weekOnly;
+              if (editModal.weeklyMajor) updated.weeklyMajor = true;
+              else if (updated.weeklyMajor === true) delete updated.weeklyMajor;
+            }
             return updated;
           }));
         } else if (type === 'monthly') {
@@ -725,6 +737,14 @@
         moveWithinGroup(prev, item.id, direction, () => true));
       const moveSchedule = (item, direction) => setSchedules(prev =>
         moveWithinGroup(prev, item.id, direction, i => i.date === item.date && (i.weekOnly === true) === (item.weekOnly === true)));
+      const moveWeeklyTask = (item, direction) => setSchedules(prev =>
+        moveWithinGroup(prev, item.id, direction, i => weekDays.includes(i.date) && (i.weekOnly === true || i.weeklyMajor === true)));
+      const removeWeeklyDesignation = id => setSchedules(prev => prev.map(s => {
+        if (s.id !== id || s.weekOnly === true) return s;
+        const next = { ...s };
+        delete next.weeklyMajor;
+        return next;
+      }));
       const moveMonthly = (id, direction) => {
         setMonthlyPlans(prev => {
           const copy = JSON.parse(JSON.stringify(prev));
@@ -1077,13 +1097,16 @@
                           className="w-4 h-4 shrink-0 rounded text-chalcedony-500 focus:ring-chalcedony-400" />
                         <button type="button" title="주간 주요업무 수정" onClick={() => openEdit('schedule', item)}
                           className="min-w-0 flex-1 py-1 text-left">
-                          <span className={`text-xs font-medium break-words ${item.completed ? 'line-through text-slate-400' : 'text-slate-800'}`}>{item.title}</span>
+                          <div className="flex flex-wrap items-center gap-1.5">
+                            {item.weekOnly !== true && <span className="shrink-0 text-[10px] text-chalcedony-700 font-semibold bg-chalcedony-100 rounded px-1 py-0.5">{Number(item.date.slice(-2))}({WEEKDAYS[weekDays.indexOf(item.date)]})</span>}
+                            <span className={`text-xs font-medium break-words min-w-0 ${item.completed ? 'line-through text-slate-400' : 'text-slate-800'}`}>{item.title}</span>
+                          </div>
                           {item.details && <span className="block text-[11px] text-slate-500 truncate">{item.details}</span>}
                         </button>
                         <div className="flex shrink-0 items-center">
-                          <OrderButtons onUp={() => moveSchedule(item, -1)} onDown={() => moveSchedule(item, 1)} />
+                          <OrderButtons onUp={() => moveWeeklyTask(item, -1)} onDown={() => moveWeeklyTask(item, 1)} />
                           <EditButton onClick={() => openEdit('schedule', item)} />
-                          <button type="button" title="삭제" onClick={() => requestDelete(item.title, 'schedule', item.id)} className="text-slate-300 hover:text-red-500 p-1"><Icon name="x" className="w-3.5 h-3.5" /></button>
+                          <button type="button" title={item.weekOnly ? '삭제' : '주간업무 지정 해제 (요일 일정 유지)'} aria-label={item.weekOnly ? `${item.title} 삭제` : `${item.title} 주간업무 지정 해제`} onClick={() => item.weekOnly ? requestDelete(item.title, 'schedule', item.id) : removeWeeklyDesignation(item.id)} className="text-slate-300 hover:text-red-500 p-1"><Icon name="x" className="w-3.5 h-3.5" /></button>
                         </div>
                       </div>
                     ))}
@@ -1121,6 +1144,7 @@
                                     <button type="button" title="요일별 일정 수정" onClick={() => openEdit('schedule', item)}
                                       className="flex items-center gap-1.5 flex-1 min-w-0 py-1 text-left">
                                       <span className={`text-xs font-medium break-words min-w-0 ${item.completed ? 'line-through text-slate-400' : 'text-slate-800'}`}>{item.title}</span>
+                                      {item.weeklyMajor === true && <span className="text-[10px] bg-amber-100 text-amber-700 px-1 py-0.5 rounded shrink-0">주간</span>}
                                       {hasDetails && <span className="text-[10px] bg-chalcedony-200 text-chalcedony-800 px-1.5 py-0.5 rounded shrink-0 font-semibold flex items-center gap-0.5">
                                         <Icon name="file-text" className="w-2.5 h-2.5" /> 메모
                                       </span>}
@@ -1496,7 +1520,7 @@
                       className={`rounded-lg px-2 py-2 text-xs font-semibold ${importSource === source ? 'bg-white text-chalcedony-700 shadow-sm' : 'text-slate-500'}`}>{label}</button>
                   ))}
                 </div>
-                <p className="text-[11px] text-slate-500">{importSource === 'schedules' ? '복사는 새 미완료 일정, 이동은 기존 완료 여부 그대로 유지.' : '여러 개 선택 후 복사(원본 유지) 또는 이동(원본 제거)을 선택하세요.'}</p>
+                <p className="text-[11px] text-slate-500">{importSource === 'schedules' ? (importModal.weekOnly ? '지정은 원래 요일 유지, 복사는 요일 미지정 업무를 별도로 생성.' : '복사는 새 미완료 일정, 이동은 기존 완료 여부 그대로 유지.') : '여러 개 선택 후 복사(원본 유지) 또는 이동(원본 제거)을 선택하세요.'}</p>
 
                 <div className="flex items-center gap-2">
                   <label htmlFor="weekly-import-category-filter" className="text-xs font-bold text-slate-700 shrink-0">{importSource === 'schedules' ? '요일' : '카테고리'}</label>
@@ -1559,7 +1583,7 @@
                   </button>
                   <button type="button" onClick={() => importSelectedTodos('move')} disabled={!selectedValidImportIds.length}
                     className="flex-1 bg-chalcedony-500 disabled:opacity-40 text-white text-xs py-3 rounded-xl font-semibold whitespace-nowrap">
-                    {selectedValidImportIds.length}개 이동
+                    {selectedValidImportIds.length}개 {importSource === 'schedules' && importModal.weekOnly ? '지정' : '이동'}
                   </button>
                 </div>
               </div>
@@ -1668,10 +1692,14 @@
                 )}
                 {editModal.type === 'schedule' && (
                   <div className="space-y-1.5">
-                    <label className="flex items-center gap-2 text-xs font-semibold text-slate-700">
-                      <input type="checkbox" checked={editModal.weekOnly} onChange={e => setEditModal(prev => ({ ...prev, weekOnly: e.target.checked }))}
+                    {editModal.originallyWeekOnly && <label className="flex items-center gap-2 text-xs font-semibold text-slate-700">
+                      <input type="checkbox" checked={editModal.weekOnly} onChange={e => setEditModal(prev => ({ ...prev, weekOnly: e.target.checked, weeklyMajor: !e.target.checked }))}
                         className="rounded text-chalcedony-500" /> 요일 미지정 (주간 주요업무)
-                    </label>
+                    </label>}
+                    {!editModal.weekOnly && <label className="flex items-center gap-2 text-xs font-semibold text-slate-700">
+                      <input type="checkbox" checked={editModal.weeklyMajor} onChange={e => setEditModal(prev => ({ ...prev, weeklyMajor: e.target.checked }))}
+                        className="rounded text-chalcedony-500" /> 주간업무에도 표시 (요일 유지)
+                    </label>}
                     <label className="text-xs font-semibold text-slate-600">{editModal.weekOnly ? '해당 주의 날짜 선택 (요일에는 표시되지 않음)' : '일정 날짜 (변경하면 해당 날짜로 이동)'}</label>
                     <input type="date" required value={editModal.date}
                       onChange={e => setEditModal(prev => ({ ...prev, date: e.target.value }))}
