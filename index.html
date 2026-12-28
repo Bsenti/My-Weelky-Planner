@@ -57,6 +57,22 @@
     const WEEKDAYS = ['월', '화', '수', '목', '금', '토', '일'];
     const PRIORITY_MEDALS = { 1: '🥇', 2: '🥈', 3: '🥉' };
     const todoPriority = todo => [1, 2, 3].includes(todo.priority) ? todo.priority : 0;
+    const rankedTodos = items => items.filter(t => !t.completed && todoPriority(t))
+      .sort((a, b) => todoPriority(a) - todoPriority(b));
+    const applyTodoRanking = (items, ids) => {
+      const ranks = new Map(ids.slice(0, 3).map((id, index) => [id, index + 1]));
+      return items.map(t => {
+        if (t.completed) return t;
+        const rank = ranks.get(t.id) || 0;
+        return rank === todoPriority(t) ? t : { ...t, priority: rank || null };
+      });
+    };
+    const compactTodoRanking = items => applyTodoRanking(items, rankedTodos(items).map(t => t.id));
+    const setTodoRanking = (items, id, rank) => {
+      const ids = rankedTodos(items).filter(t => t.id !== id).map(t => t.id);
+      if (rank) ids.splice(Math.min(rank - 1, ids.length), 0, id);
+      return applyTodoRanking(items, ids);
+    };
     // 기기 현지 날짜를 YYYY-MM-DD로 변환합니다. UTC로 바꾸지 않으므로 자정에 날짜가 어긋나지 않습니다.
     const getLocalDateString = (date) =>
       `${date.getFullYear()}-${String(date.getMonth() + 1).padStart(2, '0')}-${String(date.getDate()).padStart(2, '0')}`;
@@ -149,7 +165,7 @@
       });
       const [todos, setTodos] = useState(() => {
         const saved = localStorage.getItem('wp_todos');
-        return saved ? JSON.parse(saved) : [];
+        return saved ? compactTodoRanking(JSON.parse(saved)) : [];
       });
       const [schedules, setSchedules] = useState(() => {
         const saved = localStorage.getItem('wp_schedules');
@@ -313,7 +329,7 @@
       const requestDelete = (title, type, id) => setDeleteModal({ isOpen: true, title, type, id });
       const confirmDelete = () => {
         const { type, id } = deleteModal;
-        if (type === 'todo') setTodos(prev => prev.filter(i => i.id !== id));
+        if (type === 'todo') setTodos(prev => compactTodoRanking(prev.filter(i => i.id !== id)));
         if (type === 'schedule') setSchedules(prev => prev.filter(i => i.id !== id));
         if (type === 'routine') setRoutines(prev => prev.filter(i => i.id !== id));
         if (type === 'monthly') {
@@ -424,13 +440,6 @@
           completedAt: !s.completed ? getLocalDateString(new Date()) : null
         } : s));
       };
-      const toggleTodoComplete = (id) => {
-        setTodos(prev => prev.map(t => t.id === id ? {
-          ...t, completed: !t.completed,
-          ...(!t.completed && todoPriority(t) ? { priority: null } : {}),
-          completedAt: !t.completed ? getLocalDateString(new Date()) : null
-        } : t));
-      };
       const handleSaveCategory = () => {
         const name = newCategoryInputRef.current?.value.trim();
         if (!name) return;
@@ -469,7 +478,7 @@
           date: importModal.targetDate, completed: false, sourceTodoId: t.id, createdAt: now
         }));
         const pickedIds = new Set(picked.map(t => t.id));
-        setTodos(prev => prev.filter(t => !pickedIds.has(t.id)));
+        setTodos(prev => compactTodoRanking(prev.filter(t => !pickedIds.has(t.id))));
         setSchedules(prev => [...prev, ...newSchedules]);
         closeWeeklyImport();
       };
@@ -576,15 +585,14 @@
           const priority = editModal.priority || 0;
           const current = todos.find(t => t.id === id);
           const desired = current?.completed ? 0 : priority;
-          const occupied = desired && todos.find(t => t.id !== id && !t.completed && todoPriority(t) === desired);
-          if (occupied && !window.confirm(`${PRIORITY_MEDALS[desired]} 순위의 “${occupied.title}”을 미지정으로 바꾸고 이 할 일을 지정할까요?`)) return;
-          setTodos(prev => prev.map(i => {
-            if (i.id === id) return { ...i, title: cleanTitle, details,
-              categoryId: categories.some(c => c.id === categoryId) ? categoryId : 'cat-uncategorized',
-              ...(desired || todoPriority(i) ? { priority: desired || null } : {}) };
-            if (desired && !i.completed && todoPriority(i) === desired) return { ...i, priority: null };
-            return i;
-          }));
+          const ranked = rankedTodos(todos);
+          if (desired && !todoPriority(current || {}) && ranked.length >= 3
+              && !window.confirm(`“${ranked[2].title}”의 우선순위를 해제하고 순위를 조정할까요? 기존 목록은 유지됩니다.`)) return;
+          setTodos(prev => {
+            const updated = prev.map(i => i.id === id ? { ...i, title: cleanTitle, details,
+              categoryId: categories.some(c => c.id === categoryId) ? categoryId : 'cat-uncategorized' } : i);
+            return current?.completed ? updated : setTodoRanking(updated, id, desired);
+          });
         } else if (type === 'routine') {
           setRoutines(prev => prev.map(i => i.id === id ? { ...i, title: cleanTitle } : i));
         } else if (type === 'schedule') {
@@ -613,7 +621,7 @@
         moveWithinGroup(prev, item.id, direction, () => true)
           .map((category, index) => ({ ...category, order: index + 1 })));
       const moveTodo = (item, direction) => setTodos(prev =>
-        moveWithinGroup(prev, item.id, direction, i => i.categoryId === item.categoryId && !i.completed && !todoPriority(i)));
+        moveWithinGroup(prev, item.id, direction, i => i.categoryId === item.categoryId && !i.completed));
       const moveRoutine = (item, direction) => setRoutines(prev =>
         moveWithinGroup(prev, item.id, direction, () => true));
       const moveSchedule = (item, direction) => setSchedules(prev =>
@@ -659,7 +667,7 @@
           if (!valid) throw new Error('잘못된 백업 파일');
           if (!window.confirm('현재 저장된 데이터가 백업 파일 내용으로 변경됩니다. 계속하시겠습니까?')) return;
           if (parsed.categories) setCategories(parsed.categories);
-          setTodos(parsed.todos);
+          setTodos(compactTodoRanking(parsed.todos));
           setSchedules(parsed.schedules);
           setRoutines(parsed.routines);
           setMonthlyPlans(parsed.monthlyPlans);
@@ -739,15 +747,13 @@
                             {todo.title}
                             <span className="block text-[10px] text-slate-500 mt-0.5">{categories.find(c => c.id === todo.categoryId)?.name || '미분류'}{todo.details?.trim() ? ' · 메모' : ''}</span>
                           </button>
-                          <button type="button" title="완료" aria-label={`${todo.title} 완료 체크`} onClick={() => toggleTodoComplete(todo.id)}
-                            className="shrink-0 text-chalcedony-700 bg-white border border-chalcedony-200 p-2 rounded-lg font-bold text-sm">✓</button>
                           <button type="button" onClick={() => requestDelete(todo.title, 'todo', todo.id)} title="삭제" className="text-slate-400 hover:text-red-500 p-1 rounded"><Icon name="x" className="w-3.5 h-3.5" /></button>
                         </> : <span className="text-xs text-slate-400">미지정</span>}
                       </div>
                     );
                   })}
                 </div>
-                <p className="text-[10px] text-slate-400 mt-2">할 일을 눌러 수정창에서 순위를 지정하세요.</p>
+                <p className="text-[10px] text-slate-400 mt-2">기존 목록과 같은 할 일입니다. 주간 이동·삭제 시 다음 순위가 올라갑니다.</p>
               </section>
               <div className="bg-white p-4 rounded-2xl border border-slate-200 shadow-xs">
                 <h2 className="text-sm font-bold text-slate-800 mb-3 flex items-center gap-1.5">
@@ -772,7 +778,7 @@
               </div>
               <div className="space-y-4">
                 {categories.map(cat => {
-                  const catTodos = todos.filter(t => t.categoryId === cat.id && !t.completed && !todoPriority(t));
+                  const catTodos = todos.filter(t => t.categoryId === cat.id && !t.completed);
                   return (
                     <div key={cat.id} className="bg-white rounded-2xl border border-slate-200 p-4 shadow-xs">
                       <div className="flex items-center justify-between gap-2 border-b border-slate-100 pb-2 mb-3">
@@ -802,12 +808,11 @@
                         <p className="text-xs text-slate-400 py-2 text-center">등록된 할 일이 없습니다.</p>
                       ) : (
                         <div className="space-y-2">
-                          {catTodos.map(todo => (
+                          {catTodos.map((todo, index) => (
                             <div key={todo.id} className="flex items-center justify-between p-2.5 rounded-xl bg-slate-50 border border-slate-100 hover:border-chalcedony-200 transition">
                               <div className="flex items-center gap-2 cursor-pointer flex-1 min-w-0">
-                                <input type="checkbox" aria-label={`${todo.title} 완료 체크`} checked={todo.completed} onChange={() => toggleTodoComplete(todo.id)}
-                                  className="w-4 h-4 shrink-0 rounded text-chalcedony-500 focus:ring-chalcedony-400" />
                                 <button type="button" onClick={() => openEdit('todo', todo)} title="할 일 수정" className="flex items-center gap-2 flex-1 min-w-0 text-left py-1">
+                                  <span aria-label={`목록 ${index + 1}번`} className="text-[11px] text-slate-400 tabular-nums font-semibold shrink-0 min-w-[1.1rem] text-right">{index + 1}.</span>
                                   <span className="text-xs text-slate-700 font-medium break-words min-w-0">{todo.title}</span>
                                   {todo.details?.trim() && <span title={todo.details} className="text-[10px] text-chalcedony-600 flex-shrink-0">메모</span>}
                                 </button>
@@ -1488,9 +1493,10 @@
                       <div className="grid grid-cols-4 gap-1" role="group" aria-label="우선순위 선택">
                         {[0, 1, 2, 3].map(rank => (
                           <button type="button" key={rank} aria-pressed={editModal.priority === rank}
+                            disabled={rank > Math.min(3, rankedTodos(todos).filter(t => t.id !== editModal.id).length + 1)}
                             aria-label={rank ? `${rank}순위 지정` : '우선순위 미지정'}
                             onClick={() => setEditModal(prev => ({ ...prev, priority: rank }))}
-                            className={`rounded-lg border p-2 text-xs font-semibold ${editModal.priority === rank ? 'bg-chalcedony-500 text-white border-chalcedony-500' : 'bg-slate-50 text-slate-600 border-slate-200'}`}>
+                            className={`rounded-lg border p-2 text-xs font-semibold disabled:opacity-40 ${editModal.priority === rank ? 'bg-chalcedony-500 text-white border-chalcedony-500' : 'bg-slate-50 text-slate-600 border-slate-200'}`}>
                             {rank ? PRIORITY_MEDALS[rank] : '미지정'}
                           </button>
                         ))}
