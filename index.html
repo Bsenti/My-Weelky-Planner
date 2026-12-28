@@ -368,13 +368,22 @@
         const mondayOfThisWeek = getWeekDaysByOffset(0)[0];
         const expiredUncompleted = schedules.filter(s => !s.completed && s.date < mondayOfThisWeek);
         if (expiredUncompleted.length > 0) {
-          const restoredTodos = expiredUncompleted.map(item => ({
-            id: item.sourceTodoId || `todo-restored-${Date.now()}-${Math.random()}`,
-            categoryId: item.categoryId || 'cat-uncategorized',
-            title: item.title, details: item.details || '', completed: false,
-            createdAt: new Date().toISOString()
-          }));
-          setTodos(prev => [...restoredTodos, ...prev]);
+          setTodos(prev => {
+            // 복사한 일정이 미완료로 만료되더라도 동일한 미완료 원본이 있으면
+            // 할 일을 중복 생성하지 않습니다. 편집한 복사본/삭제된 원본의 내용은 복구합니다.
+            const restoredTodos = expiredUncompleted.filter(item => {
+              if (!item.copiedFromTodoId) return true;
+              return !prev.some(t => t.id === item.copiedFromTodoId && !t.completed &&
+                t.title === item.title && (t.details || '') === (item.details || '') &&
+                (t.categoryId || 'cat-uncategorized') === (item.categoryId || 'cat-uncategorized'));
+            }).map(item => ({
+              id: item.sourceTodoId || createPlannerId('todo-restored'),
+              categoryId: item.categoryId || 'cat-uncategorized',
+              title: item.title, details: item.details || '', completed: false,
+              createdAt: new Date().toISOString()
+            }));
+            return restoredTodos.length ? [...restoredTodos, ...prev] : prev;
+          });
           setSchedules(prev => prev.filter(s => !(!s.completed && s.date < mondayOfThisWeek)));
         }
       }, [todayStr]);
@@ -523,17 +532,20 @@
         const rest = prev.filter(id => !items.some(t => t.id === id));
         return all ? rest : [...rest, ...items.map(t => t.id)];
       });
-      const importSelectedTodos = () => {
+      const importSelectedTodos = (mode) => {
         const picked = weeklyImportGroups.flatMap(g => g.items).filter(t => selectedValidImportIds.includes(t.id));
         if (!picked.length) return;
         const now = new Date().toISOString();
         const newSchedules = picked.map(t => ({
-          id: `sched-${Date.now()}-${Math.random().toString(36).slice(2, 9)}`,
+          id: createPlannerId('sched'),
           title: t.title, details: t.details || '', categoryId: t.categoryId,
-          date: importModal.targetDate, ...(importModal.weekOnly ? {weekOnly: true} : {}), completed: false, sourceTodoId: t.id, createdAt: now
+          date: importModal.targetDate, ...(importModal.weekOnly ? {weekOnly: true} : {}), completed: false,
+          ...(mode === 'copy' ? { copiedFromTodoId: t.id } : { sourceTodoId: t.id }), createdAt: now
         }));
-        const pickedIds = new Set(picked.map(t => t.id));
-        setTodos(prev => compactTodoRanking(prev.filter(t => !pickedIds.has(t.id))));
+        if (mode !== 'copy') {
+          const pickedIds = new Set(picked.map(t => t.id));
+          setTodos(prev => compactTodoRanking(prev.filter(t => !pickedIds.has(t.id))));
+        }
         setSchedules(prev => [...prev, ...newSchedules]);
         closeWeeklyImport();
       };
@@ -1434,7 +1446,7 @@
                   <h3 className="text-sm font-bold text-slate-800">{importModal.weekOnly ? '주간 주요업무로 할 일 가져오기' : `${importModal.targetDate}에 할 일 가져오기`}</h3>
                   <button type="button" onClick={closeWeeklyImport} className="text-slate-400"><Icon name="x" className="w-4 h-4" /></button>
                 </div>
-                <p className="text-[11px] text-slate-500">여러 개를 선택할 수 있습니다. 가져온 항목은 할 일에서 빠지고 {importModal.weekOnly ? '요일 미지정 주요업무로' : '이 날짜로'} 이동합니다.</p>
+                <p className="text-[11px] text-slate-500">여러 개 선택 후 복사(원본 유지) 또는 이동(원본 제거)을 선택하세요.</p>
 
                 {/* 기존 카테고리 필터와 전체 선택·선택 해제 기능 유지 */}
                 <div className="flex items-center gap-2">
@@ -1493,9 +1505,13 @@
                 </div>
                 <div className="flex gap-2 pt-2 border-t">
                   <button type="button" onClick={closeWeeklyImport} className="flex-1 bg-slate-100 text-slate-600 text-xs py-3 rounded-xl font-semibold">취소</button>
-                  <button type="button" onClick={importSelectedTodos} disabled={!selectedValidImportIds.length}
+                  <button type="button" onClick={() => importSelectedTodos('copy')} disabled={!selectedValidImportIds.length}
+                    className="flex-1 border border-chalcedony-300 bg-chalcedony-50 text-chalcedony-700 disabled:opacity-40 text-xs py-3 rounded-xl font-semibold whitespace-nowrap">
+                    {selectedValidImportIds.length}개 복사
+                  </button>
+                  <button type="button" onClick={() => importSelectedTodos('move')} disabled={!selectedValidImportIds.length}
                     className="flex-1 bg-chalcedony-500 disabled:opacity-40 text-white text-xs py-3 rounded-xl font-semibold whitespace-nowrap">
-                    {selectedValidImportIds.length}개 가져오기
+                    {selectedValidImportIds.length}개 이동
                   </button>
                 </div>
               </div>
