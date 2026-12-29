@@ -128,39 +128,43 @@
       </>
     ));
 
-    // 일정 상세 메모는 독립 입력기로 처리해 글자마다 전체 앱이 갱신되지 않게 합니다.
-    // 입력이 멈추면 저장하고, 다른 입력칸으로 옮기거나 해당 화면을 닫아도 저장합니다.
-    const ScheduleNoteInput = ({ initialValue, onSave }) => {
-      const inputRef = React.useRef(null);
-      const saveRef = React.useRef(onSave);
-      saveRef.current = onSave;
-      const timerRef = React.useRef(null);
-      const savedRef = React.useRef(initialValue || '');
-      const draftRef = React.useRef(initialValue || '');
-      const commit = () => {
-        clearTimeout(timerRef.current);
-        const next = draftRef.current;
-        if (next !== savedRef.current) {
-          savedRef.current = next;
-          saveRef.current(next);
+    // 모든 실제 수정은 쓰기 권한을 가진 탭에서만 즉시 저장합니다.
+    // 화면을 닫거나 숨길 때 이전 배열 전체를 다시 쓰지 않습니다.
+    let editorActive = false;
+    const useStoredState = (key, fallback, normalize = value => value) => {
+      const [value, setValue] = useState(() => {
+        const raw = localStorage.getItem(key);
+        return normalize(raw === null ? fallback : JSON.parse(raw));
+      });
+      const current = React.useRef(value);
+      const persist = next => {
+        if (!editorActive) throw new Error('편집 권한이 없는 탭입니다.');
+        const raw = JSON.stringify(next);
+        try {
+          if (localStorage.getItem(key) !== raw) localStorage.setItem(key, raw);
+        } catch (error) {
+          alert('저장하지 못했습니다. 저장 공간을 확인하고 다시 시도하세요.');
+          throw error;
         }
       };
-      React.useEffect(() => () => {
-        clearTimeout(timerRef.current);
-        if (draftRef.current !== savedRef.current) saveRef.current(draftRef.current);
-      }, []);
-      return (
-        <textarea ref={inputRef} rows="2" placeholder="세부사항을 입력하세요..."
-          defaultValue={initialValue || ''}
-          onChange={e => {
-            draftRef.current = e.target.value;
-            clearTimeout(timerRef.current);
-            timerRef.current = setTimeout(commit, 500);
-          }}
-          onBlur={commit}
-          className="w-full text-xs p-2 rounded-lg bg-white border border-slate-200 outline-none focus:border-chalcedony-500 text-slate-700" />
-      );
+      // 이전 기본값과 우선순위 정규화 규칙만 유지. 동일한 값은 다시 쓰지 않음.
+      useEffect(() => { persist(current.current); }, []);
+      const update = change => {
+        const next = typeof change === 'function' ? change(current.current) : change;
+        persist(next);
+        current.current = next;
+        setValue(next);
+      };
+      return [value, update];
     };
+
+    // 메모도 입력하는 즉시 저장하여 저장 전 앱을 닫는 경우를 방지합니다.
+    const ScheduleNoteInput = ({ initialValue, onSave }) => (
+      <textarea rows="2" placeholder="세부사항을 입력하세요..."
+        defaultValue={initialValue || ''}
+        onChange={e => onSave(e.target.value)}
+        className="w-full text-xs p-2 rounded-lg bg-white border border-slate-200 outline-none focus:border-chalcedony-500 text-slate-700" />
+    );
 
     // [추가] 같은 카테고리/요일 안에서 해당 항목의 위치만 교환
     const moveWithinGroup = (list, id, direction, belongsToGroup) => {
@@ -178,26 +182,11 @@
     const App = () => {
       const [showSplash, setShowSplash] = useState(true);
       const [activeTab, setActiveTab] = useState('todos');
-      const [categories, setCategories] = useState(() => {
-        const saved = localStorage.getItem('wp_categories');
-        return saved ? JSON.parse(saved) : INITIAL_CATEGORIES;
-      });
-      const [todos, setTodos] = useState(() => {
-        const saved = localStorage.getItem('wp_todos');
-        return saved ? compactTodoRanking(JSON.parse(saved)) : [];
-      });
-      const [schedules, setSchedules] = useState(() => {
-        const saved = localStorage.getItem('wp_schedules');
-        return saved ? JSON.parse(saved) : [];
-      });
-      const [routines, setRoutines] = useState(() => {
-        const saved = localStorage.getItem('wp_routines');
-        return saved ? JSON.parse(saved) : INITIAL_ROUTINES;
-      });
-      const [monthlyPlans, setMonthlyPlans] = useState(() => {
-        const saved = localStorage.getItem('wp_monthlyPlans');
-        return saved ? JSON.parse(saved) : {};
-      });
+      const [categories, setCategories] = useStoredState('wp_categories', INITIAL_CATEGORIES);
+      const [todos, setTodos] = useStoredState('wp_todos', [], compactTodoRanking);
+      const [schedules, setSchedules] = useStoredState('wp_schedules', []);
+      const [routines, setRoutines] = useStoredState('wp_routines', INITIAL_ROUTINES);
+      const [monthlyPlans, setMonthlyPlans] = useStoredState('wp_monthlyPlans', {});
 
       const [weekOffset, setWeekOffset] = useState(0);
       const [currentMonthNav, setCurrentMonthNav] = useState(() => {
@@ -236,29 +225,6 @@
         const timer = setTimeout(() => setShowSplash(false), 1500);
         return () => clearTimeout(timer);
       }, []);
-      useEffect(() => { localStorage.setItem('wp_categories', JSON.stringify(categories)); }, [categories]);
-      useEffect(() => { localStorage.setItem('wp_todos', JSON.stringify(todos)); }, [todos]);
-      // 일정 메모 저장은 debounce하되, 화면이 숨겨질 때 즉시 기록합니다.
-      const schedulesRef = React.useRef(schedules);
-      schedulesRef.current = schedules;
-      useEffect(() => {
-        const save = () => localStorage.setItem('wp_schedules', JSON.stringify(schedulesRef.current));
-        const timer = setTimeout(save, 300);
-        return () => clearTimeout(timer);
-      }, [schedules]);
-      useEffect(() => {
-        const save = () => localStorage.setItem('wp_schedules', JSON.stringify(schedulesRef.current));
-        const onVisibilityChange = () => { if (document.hidden) save(); };
-        window.addEventListener('pagehide', save);
-        document.addEventListener('visibilitychange', onVisibilityChange);
-        return () => {
-          window.removeEventListener('pagehide', save);
-          document.removeEventListener('visibilitychange', onVisibilityChange);
-        };
-      }, []);
-      useEffect(() => { localStorage.setItem('wp_routines', JSON.stringify(routines)); }, [routines]);
-      useEffect(() => { localStorage.setItem('wp_monthlyPlans', JSON.stringify(monthlyPlans)); }, [monthlyPlans]);
-
       // 목록/가져오기 화면은 모두 현재 todos 상태를 공유합니다.
       // 과거에 삭제된 카테고리를 가리키는 항목은 없애지 않고 '미분류'로 복구합니다.
       useEffect(() => {
@@ -593,8 +559,8 @@
             id: createPlannerId('sched'), title: t.title, details: t.details || '', categoryId: t.categoryId,
             completed: false, ...(mode === 'copy' ? { copiedFromTodoId: t.id } : { sourceTodoId: t.id }), createdAt: now
           }));
-          if (mode !== 'copy') setTodos(prev => compactTodoRanking(prev.filter(t => !pickedIds.has(t.id))));
           setSchedules(prev => [...prev, ...newSchedules]);
+          if (mode !== 'copy') setTodos(prev => compactTodoRanking(prev.filter(t => !pickedIds.has(t.id))));
         }
         closeWeeklyImport();
       };
@@ -1720,7 +1686,47 @@
     };
 
     const root = ReactDOM.createRoot(document.getElementById('root'));
-    root.render(<App />);
+    const StorageWait = ({ unsupported = false }) => (
+      <main className="min-h-screen flex items-center justify-center p-5">
+        <section role="status" className="w-full max-w-sm bg-white border border-slate-200 shadow-sm rounded-2xl p-6 text-center space-y-3">
+          <h1 className="text-lg font-bold text-slate-800">{unsupported ? '안전한 저장 기능이 필요합니다' : '다른 탭에서 플래너 사용 중'}</h1>
+          <p className="text-sm text-slate-500 leading-relaxed">{unsupported
+            ? '일정 보호를 위해 최신 Chrome 등 잠금 기능을 지원하는 브라우저로 열어주세요.'
+            : '데이터가 덮어써지지 않도록 한 탭에서만 편집할 수 있어요. 먼저 열린 플래너를 닫으면 이 화면이 자동으로 열립니다.'}</p>
+        </section>
+      </main>
+    );
+    // Web Locks: 동일한 사이트의 다른 탭과 저장 권한을 공유하지 않습니다.
+    // 대기 탭은 App 자체가 마운트되지 않아 localStorage에 아무것도 기록하지 않습니다.
+    if (!navigator.locks?.request) {
+      root.render(<StorageWait unsupported />);
+    } else {
+      let releaseEditor;
+      const pending = new AbortController();
+      let leaving = false;
+      root.render(<StorageWait />);
+      window.addEventListener('pagehide', () => {
+        leaving = true;
+        editorActive = false;
+        pending.abort();
+        // 즉시 저장 방식이므로 종료 시 이전 상태를 다시 저장하지 않습니다.
+        if (releaseEditor) releaseEditor();
+      });
+      // 뒤로가기 캐시에서 되살아난 탭은 낡은 React 상태를 사용하지 않습니다.
+      window.addEventListener('pageshow', e => { if (e.persisted) location.reload(); });
+      navigator.locks.request('weekly-planner-storage-writer', { mode: 'exclusive', signal: pending.signal }, () => {
+        if (leaving) return;
+        editorActive = true;
+        root.render(<App />);
+        return new Promise(resolve => { releaseEditor = resolve; });
+      }).catch(error => {
+        if (!leaving) {
+          editorActive = false;
+          root.render(<StorageWait unsupported />);
+          console.error('Planner storage lock unavailable', error);
+        }
+      });
+    }
   </script>
 </body>
 </html>
